@@ -179,7 +179,7 @@ export default class VaultNicknamePlugin extends Plugin {
             originalDesktopVaultSwitcherElement.style.position = 'relative';
 
             this.desktopVaultSwitcherElement =
-                originalDesktopVaultSwitcherElement.createDiv('.workspace-drawer-vault-switcher-vault-nickname-interceptor');
+                originalDesktopVaultSwitcherElement.createDiv('workspace-drawer-vault-switcher-vault-nickname-interceptor');
 
             Object.assign(
                 this.desktopVaultSwitcherElement.style,
@@ -209,7 +209,7 @@ export default class VaultNicknamePlugin extends Plugin {
         }
 
         if (this.desktopVaultSwitcherElement) {
-            this.desktopVaultSwitcherElement.style.display = use ? 'block' : 'hidden';
+            this.desktopVaultSwitcherElement.style.display = use ? 'block' : 'none';
         }
     }
 
@@ -262,14 +262,33 @@ export default class VaultNicknamePlugin extends Plugin {
     /// This function changes the vault names shown in the vault popup menu
     /// to the names provided by the vault's personal Vault Nickname plugin.
     ///
-    onVaultSwitcherClicked(event: Event) {
+    onVaultSwitcherClicked(event: MouseEvent) {
         if (event.shiftKey) {
             // Allow holding the shift key to call the original behavior.
             return;
         }
 
-        event.stopPropagation();
+        // Build the menu before stopping propagation. If anything throws
+        // (for example, an undocumented Obsidian API that changed), the click
+        // falls through to Obsidian's own vault switcher instead of leaving
+        // the switcher dead.
+        let menu: Menu;
+        try {
+            menu = this.buildVaultSwitcherMenu();
+        }
+        catch (err) {
+            console.error('Vault Nickname: could not build the vault menu; falling back to the default vault switcher.', err);
+            return;
+        }
 
+        event.stopPropagation();
+        menu.showAtMouseEvent(event);
+    }
+
+    /// Build the vault switcher menu, listing every known vault by its
+    /// nickname.
+    ///
+    buildVaultSwitcherMenu(): Menu {
         // TODO: This is at least one API that prevents support on mobile
         //       (thanks @joethei for identifying). Need to find a
         //       mobile - friendly alternative.
@@ -293,7 +312,7 @@ export default class VaultNicknamePlugin extends Plugin {
             // to correctly determine a non-active vault's config directory.
             // Thanks, @mnaoumov!
             // https://forum.obsidian.md/t/sharing-plugin-data-between-vaults-stumped-by-override-config-folder/92570/2
-            const vaultConfigFolderName = App.getOverrideConfigDir(vaultKey)
+            const vaultConfigFolderName = this.getOverrideConfigDir(vaultKey)
 
             if (vaultConfigFolderName) {
                 // A custom config folder name is used so we update the
@@ -329,15 +348,22 @@ export default class VaultNicknamePlugin extends Plugin {
             }
 
             if (settingsFileExists) {
-                const vaultPluginSettingsJson =
-                    this.readUtf8FileSync(vaultPluginSettingsFilePath);
+                try {
+                    const vaultPluginSettingsJson =
+                        this.readUtf8FileSync(vaultPluginSettingsFilePath);
 
-                if (vaultPluginSettingsJson) {
-                    const vaultPluginSettings = JSON.parse(vaultPluginSettingsJson);
+                    if (vaultPluginSettingsJson) {
+                        const vaultPluginSettings = JSON.parse(vaultPluginSettingsJson);
 
-                    if (vaultPluginSettings && vaultPluginSettings.nickname && vaultPluginSettings.nickname.trim()) {
-                        vaultName = vaultPluginSettings.nickname.trim();
+                        if (vaultPluginSettings && vaultPluginSettings.nickname && vaultPluginSettings.nickname.trim()) {
+                            vaultName = vaultPluginSettings.nickname.trim();
+                        }
                     }
+                }
+                catch (err) {
+                    // One unreadable settings file shouldn't break the whole
+                    // menu; show the folder name for that vault instead.
+                    console.error(`Vault Nickname: could not read ${vaultPluginSettingsFilePath}`, err);
                 }
             }
 
@@ -384,14 +410,35 @@ export default class VaultNicknamePlugin extends Plugin {
                 )
         );
 
-        menu.showAtMouseEvent(event);
+        return menu;
+    }
+
+    /// Get a vault's override config folder name (set under Settings > About
+    /// > Override config folder), or `null` if it uses the default.
+    ///
+    /// Obsidian used to expose this as the undocumented static
+    /// `App.getOverrideConfigDir`, which was removed in Obsidian 1.14+.
+    /// Calling it threw inside the click handler and made the vault switcher
+    /// unusable. Obsidian still stores the value in local storage under
+    /// `<vault id>-config`, so read it from there when the static is missing.
+    ///
+    getOverrideConfigDir(vaultId: string): string | null {
+        const legacyGetter = (App as any).getOverrideConfigDir;
+        if (typeof legacyGetter === 'function') {
+            return legacyGetter.call(App, vaultId);
+        }
+
+        const configDir = window.localStorage.getItem(vaultId + '-config');
+        return (typeof configDir === 'string' && configDir.startsWith('.') && configDir !== '.') ?
+            configDir :
+            null;
     }
 
     /// Invoked when the user context-clicks on the vault switcher drop down.
     /// Adds a "Set nickname" item to the spawned menu as a shortcut to the
     /// plugin's settings page.
     ///
-    async onVaultSwitcherContextMenu() {
+    async onVaultSwitcherContextMenu(event: MouseEvent) {
         if (Platform.isMobile) {
             // Feature doesn't exist on mobile.
             return;
