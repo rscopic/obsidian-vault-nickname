@@ -20,6 +20,7 @@ This plugin is intended to help disambiguate vaults that share the same folder n
 * **@rashad-malik** for suggesting the nickname file be kept in the plugin's install directory.
 * **@dominique-unruh** for reporting a regression on Linux.
 * **@dudareviv** for adding support for reading UF8-BOM nickname config files.
+* **@davidvkimball** for fixing the vault switcher's interaction with already-opened vaults and replacing the removed `App.getOverrideConfigDir`.
 
 ## Install guide:
 1. Open Obsidian's **Settings**.
