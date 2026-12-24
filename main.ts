@@ -1,5 +1,7 @@
 import {
     App,
+    FuzzyMatch,
+    FuzzySuggestModal,
     Menu,
     Platform,
     Plugin,
@@ -8,12 +10,50 @@ import {
     TAbstractFile,
     WorkspaceLeaf,
     normalizePath,
+    renderResults,
 } from "obsidian";
 
 interface VaultNicknamePluginSettings {
     overrideAppTitle: string;
 
     enableBackwardsCompatibilty: boolean;
+}
+
+/// A vault's details as returned by Obsidian's `vault-list` command.
+///
+/// This object is quite sparse, only offering the vault's path, therefore it is
+/// used only temporarily to transform it into our more verbose
+/// `QualifiedVaultEntry` object.
+///
+interface RawVaultEntry {
+    /// The path to the vault.
+    path: string;
+    /// Timestamp as returned by Obsidian.
+    ts: number;
+    /// Whether this vault entry corresponds to the vault that is running the plugin.
+    active: boolean;
+    /// Whether the vault is open in any Obsidian instance.
+    open?: boolean;
+}
+
+/// A vault's nickname-aware details.
+///
+interface QualifiedVaultEntry extends RawVaultEntry {
+    /// The vault's ID.
+    key: string;
+    /// The vault's nickname if it is using one. Otherwise, the vault's regular
+    /// name.
+    name: string;
+}
+
+interface ObsidianCommandEntry {
+    callback: (...args: unknown[]) => unknown;
+}
+
+interface ObsidianApp extends App {
+    commands: {
+        commands: Record<string, ObsidianCommandEntry>
+    };
 }
 
 interface VaultNicknameSharedPluginSettings {
@@ -50,6 +90,68 @@ const VAULT_SHARED_SETTINGS_FILE_PATH = "data-shared.json";
 ///
 const VAULT_LOCAL_LEGACY_SHARED_SETTINGS_FILE_PATH = ".vault-nickname";
 
+const APP_COMMAND_OPEN_ANOTHER_VAULT = "app:open-another-vault";
+
+function openOrFocusVault(vault: QualifiedVaultEntry) {
+    // Open (or focus) the vault via Obsidian's internal
+    // "vault-open" IPC channel; the same one the built-in
+    // vault switcher uses. Passing `false` reuses the
+    // existing window rather than opening a new one.
+    //
+    // The previous approach,
+    // `window.open('obsidian://open?vault=...')`, silently
+    // failed to switch when the target vault was already
+    // open in another window, leaving the user stuck on the
+    // current vault.
+    const ipcRenderer = require("electron").ipcRenderer;
+    const result =
+        ipcRenderer.sendSync("vault-open", vault.path, false);
+
+    if (result !== true) {
+        console.error(`Failed to open vault '${vault.name}': ${result}`);
+    }
+}
+
+/// This is a modal that recreates Obsidian's vanilla Open Vault menu (accessed
+/// via a hotkey) but displays the vaults' nicknames.
+///
+export class OpenAnotherVaultUsingNicknamesModal extends FuzzySuggestModal<QualifiedVaultEntry> {
+    private readonly vaults: QualifiedVaultEntry[];
+
+    constructor(app: App, vaults: QualifiedVaultEntry[]) {
+        super(app);
+        this.vaults = vaults;
+        this.emptyStateText = window.OBSIDIAN_DEFAULT_I18N.setting.thirdPartyPlugin.labelNoResultsFound;
+        this.setPlaceholder(window.OBSIDIAN_DEFAULT_I18N.commands.changeVault);
+    }
+
+    getItemText(vault: QualifiedVaultEntry): string {
+        return vault.name;
+    }
+
+    getItems(): QualifiedVaultEntry[] {
+        return this.vaults;
+    }
+
+    renderSuggestion(match: FuzzyMatch<QualifiedVaultEntry>, el: HTMLElement) {
+        el.classList.toggle("mod-complex", true);
+
+        const suggestionContent = el.createDiv("suggestion-content");
+        const suggestionTitle = suggestionContent.createDiv("suggestion-title");
+        renderResults(suggestionTitle, match.item.name, match.match);
+
+        const suggestionAux = el.createDiv("suggestion-aux");
+        if (match.item.active) {
+            const flair = suggestionAux.createSpan("flair mod-pop");
+            flair.innerText = window.OBSIDIAN_DEFAULT_I18N.setting.appearance.labelCurrentlyActive;
+        }
+    }
+
+    onChooseItem(vault: QualifiedVaultEntry, evt: MouseEvent | KeyboardEvent): void {
+        openOrFocusVault(vault);
+    }
+}
+
 export default class VaultNicknamePlugin extends Plugin {
 
     /// Is the plugin is enabled. Used by `onload` to reliably check the
@@ -77,12 +179,27 @@ export default class VaultNicknamePlugin extends Plugin {
     ///
     activeLeafChangeCallback: (_: WorkspaceLeaf | null) => void;
 
+    originalOpenAnotherVaultCommand?: (...args: unknown[]) => unknown;
+
     async onload() {
         this.isEnabled = true;
 
         // Create bound callbacks for access to `this` pointer.
         this.vaultItemRenamedCallback = this.onVaultItemRenamed.bind(this);
         this.activeLeafChangeCallback = this.onActiveLeafChange.bind(this);
+
+        const obsidianApp = this.app as ObsidianApp;
+        if (obsidianApp) {
+            this.originalOpenAnotherVaultCommand = obsidianApp.commands.commands[APP_COMMAND_OPEN_ANOTHER_VAULT].callback;
+
+            obsidianApp.commands.commands[APP_COMMAND_OPEN_ANOTHER_VAULT].callback =
+                () => {
+                    new OpenAnotherVaultUsingNicknamesModal(
+                        this.app,
+                        this.fetchVaultList(),
+                    ).open();
+                };
+        }
 
         // Ensure the nickname file exists so other vaults can immediately
         // display its nickname.
@@ -151,6 +268,12 @@ export default class VaultNicknamePlugin extends Plugin {
     onunload() {
         this.isEnabled = false;
 
+        const obsidianApp = this.app as ObsidianApp;
+        if (this.originalOpenAnotherVaultCommand) {
+            obsidianApp.commands.commands[APP_COMMAND_OPEN_ANOTHER_VAULT].callback =
+                this.originalOpenAnotherVaultCommand;
+        }
+
         this.useVaultSwitcherCallbacks(false);
         this.refreshVaultDisplayName();
 
@@ -166,9 +289,9 @@ export default class VaultNicknamePlugin extends Plugin {
     /// to make the plugin work on macOS where these context menus are rendered
     /// natively and otherwise couldn't be modified.
     ///
-    onLayoutReady() {
+    async onLayoutReady() {
         const originalDesktopVaultSwitcherElement =
-            window.activeDocument.querySelector('.workspace-drawer-vault-switcher');
+            await this.waitForSelector(window.document, '.workspace-drawer-vault-switcher', 200);
 
         if (!originalDesktopVaultSwitcherElement) {
             console.error('Vault switcher element not found. Cannot create element to intercept its events.');
@@ -216,7 +339,7 @@ export default class VaultNicknamePlugin extends Plugin {
     /// Query for a selector. If not found, try observing for
     /// `timeoutMilliseconds` for it to be added, otherwise return `null`.
     ///
-    async waitForSelector(searchFrom: Document | Element , selector: string, timeoutMilliseconds: number) : Promise<Element|null> {
+    async waitForSelector(searchFrom: Document | Element, selector: string, timeoutMilliseconds: number) : Promise<Element|null> {
         return new Promise<Element | null>(resolve => {
             const element = searchFrom.querySelector(selector);
 
@@ -285,10 +408,9 @@ export default class VaultNicknamePlugin extends Plugin {
         menu.showAtMouseEvent(event);
     }
 
-    /// Build the vault switcher menu, listing every known vault by its
-    /// nickname.
+    /// Obtain a list of all known vaults.
     ///
-    buildVaultSwitcherMenu(): Menu {
+    fetchVaultList(): QualifiedVaultEntry[] {
         // TODO: This is at least one API that prevents support on mobile
         //       (thanks @joethei for identifying). Need to find a
         //       mobile - friendly alternative.
@@ -296,10 +418,10 @@ export default class VaultNicknamePlugin extends Plugin {
         const ipcRenderer = require("electron").ipcRenderer;
         const vaults = ipcRenderer.sendSync("vault-list");
 
-        const menu = new Menu();
+        const qualifiedVaults: QualifiedVaultEntry[] = [];
 
-        for (let vaultKey in vaults) {
-            const vault = vaults[vaultKey];
+        for (const vaultKey in vaults) {
+            const vault = vaults[vaultKey] as RawVaultEntry;
 
             const vaultPath = this.safeNormalizePath(vault.path);
 
@@ -308,10 +430,6 @@ export default class VaultNicknamePlugin extends Plugin {
             // Assume that the vault uses the default config folder name.
             let pluginInstallDir = this.manifest.dir
 
-            // We use an undocumented `App.getOverrideConfigDir` function here
-            // to correctly determine a non-active vault's config directory.
-            // Thanks, @mnaoumov!
-            // https://forum.obsidian.md/t/sharing-plugin-data-between-vaults-stumped-by-override-config-folder/92570/2
             const vaultConfigFolderName = this.getOverrideConfigDir(vaultKey)
 
             if (vaultConfigFolderName) {
@@ -367,34 +485,41 @@ export default class VaultNicknamePlugin extends Plugin {
                 }
             }
 
-            const isActiveVault = vault.path === this.app.vault.adapter.basePath;
+            qualifiedVaults.push(
+                {
+                    key: vaultKey,
+                    name: vaultName,
+                    path: vault.path,
+                    ts: vault.ts,
+                    open: vault.open,
+                    active: vault.path === this.app.vault.adapter.basePath
+                }
+            );
+        }
 
+        return qualifiedVaults;
+    }
+
+    /// Build the vault switcher menu, listing every known vault by its
+    /// nickname.
+    ///
+    buildVaultSwitcherMenu(): Menu {
+        const menu = new Menu();
+
+        const vaults = this.fetchVaultList();
+
+        for (const vault of vaults) {
             menu.addItem((item) =>
                 item
-                    .setTitle(vaultName)
-                    .setChecked(isActiveVault)
+                    .setTitle(vault.name)
+                    .setChecked(vault.active)
                     .onClick(() => {
-                        if (isActiveVault) {
+                        if (vault.active) {
                             // Already viewing this vault; nothing to switch to.
                             return;
                         }
 
-                        // Open (or focus) the vault via Obsidian's internal
-                        // "vault-open" IPC channel; the same one the built-in
-                        // vault switcher uses. Passing `false` reuses the
-                        // existing window rather than opening a new one.
-                        //
-                        // The previous approach,
-                        // `window.open('obsidian://open?vault=...')`, silently
-                        // failed to switch when the target vault was already
-                        // open in another window, leaving the user stuck on the
-                        // current vault.
-                        const result =
-                            ipcRenderer.sendSync("vault-open", vault.path, false);
-
-                        if (result !== true) {
-                            console.error(`Failed to open vault '${vaultName}': ${result}`);
-                        }
+                        openOrFocusVault(vault);
                     })
             );
         }
@@ -423,6 +548,10 @@ export default class VaultNicknamePlugin extends Plugin {
     /// `<vault id>-config`, so read it from there when the static is missing.
     ///
     getOverrideConfigDir(vaultId: string): string | null {
+        // We use an undocumented `App.getOverrideConfigDir` function here
+        // to correctly determine a non-active vault's config directory.
+        // Thanks, @mnaoumov!
+        // https://forum.obsidian.md/t/sharing-plugin-data-between-vaults-stumped-by-override-config-folder/92570/2
         const legacyGetter = (App as any).getOverrideConfigDir;
         if (typeof legacyGetter === 'function') {
             return legacyGetter.call(App, vaultId);
@@ -671,7 +800,7 @@ export default class VaultNicknamePlugin extends Plugin {
     async getVaultTitleElement(): Promise<Element | null> {
         // A timeout is necessary to reliably grab the title on mobile startup.
         return await this.waitForSelector(
-            window.activeDocument,
+            window.document,
             Platform.isDesktop ? '.workspace-drawer-vault-name' : '.workspace-drawer-header-name-text',
             200
         );
